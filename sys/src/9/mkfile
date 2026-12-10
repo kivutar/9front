@@ -1,6 +1,7 @@
 ARCH=\
 	arm64\
 	bcm64\
+	bcm2712\
 	bcm\
 	cycv\
 	imx8\
