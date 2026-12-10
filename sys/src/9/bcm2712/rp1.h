@@ -6,4 +6,5 @@ enum {
 #define Rp1Dma	0x1000000000ULL
 
 u32int*	rp1regs(void);
-int	rp1irq(int);
+int	rp1irq(int, int);
+void	rp1iack(int);

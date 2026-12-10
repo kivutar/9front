@@ -141,5 +141,6 @@ rebootcode.out:		rebootcode.$O cache.v8.$O
 
 $CONF.clean:
 	rm -rf $p$CONF s$p$CONF errstr.h screen.h dwcotg.h $CONF.c boot$CONF.c
-rp1.$O usbxhcirp1.$O: rp1.h
+rp1.$O usbxhcirp1.$O ethergem.$O: rp1.h
+ethergem.$O: ../port/netif.h ../port/etherif.h ../port/ethermii.h
 usbxhcirp1.$O: ../port/usb.h ../port/usbxhci.h
