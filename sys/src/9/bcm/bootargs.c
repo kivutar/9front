@@ -14,6 +14,16 @@ static int nconf;
 static char maxmem[256];
 static char emmc2bus[38];
 static char pciwin[38], pcidmawin[38];
+static char simplefb[128];
+static char pinctrl[32];
+static int rootac = 2, rootsc = 1;
+
+static struct {
+	char	path[64];
+	uvlong	addr, size;
+	u32int	width, height, stride;
+	char	format[16];
+} fb;
 
 static int
 findconf(char *k)
@@ -79,6 +89,7 @@ enum {
 	DtBeginNode	= 1,
 	DtEndNode	= 2,
 	DtProp		= 3,
+	DtNop		= 4,
 	DtEnd		= 9,
 };
 
@@ -88,31 +99,67 @@ beget4(uchar *p)
 	return (u32int)p[0]<<24 | (u32int)p[1]<<16 | (u32int)p[2]<<8 | (u32int)p[3];
 }
 
+static uvlong
+getcells(uchar *p, int n)
+{
+	if(n == 2)
+		return (uvlong)beget4(p)<<32 | beget4(p+4);
+	return beget4(p);
+}
+
 static void
 devtreeprop(char *path, char *key, void *val, int len)
 {
 	uvlong addr, size;
 	uchar *p = val;
 	char *s;
+	int n;
 
+	if(path[0] == 0 && len == 4){
+		if(strcmp(key, "#address-cells") == 0)
+			rootac = beget4(p);
+		else if(strcmp(key, "#size-cells") == 0)
+			rootsc = beget4(p);
+		return;
+	}
 	if((strcmp(path, "/memory") == 0 || strcmp(path, "/memory@0") == 0)
 	&& strcmp(key, "reg") == 0){
-		if(findconf("*maxmem") < 0 && len > 0 && (len % (3*4)) == 0){
-			addr = (uvlong)beget4(p)<<32 | beget4(p+4);
-			addr += beget4(p+8);
+		n = (rootac+rootsc)*4;
+		if(findconf("*maxmem") < 0 && len > 0 && (len % n) == 0){
+			addr = getcells(p, rootac);
+			addr += getcells(p+rootac*4, rootsc);
 			s = seprint(maxmem, &maxmem[sizeof(maxmem)], "%#llux", addr);
-			p += 3*4;
-			len -= 3*4;
+			p += n;
+			len -= n;
 			while(len > 0){
-				addr = (uvlong)beget4(p)<<32 | beget4(p+4);
+				addr = getcells(p, rootac);
 				s = seprint(s, &maxmem[sizeof(maxmem)], " %#llux", addr);
-				addr += beget4(p+8);
+				addr += getcells(p+rootac*4, rootsc);
 				s = seprint(s, &maxmem[sizeof(maxmem)], " %#llux", addr);
-				p += 3*4;
-				len -= 3*4;
+				p += n;
+				len -= n;
 			}
 			addconf("*maxmem", maxmem);
 		}
+		return;
+	}
+	if(strstr(path, "/framebuffer@") != nil){
+		if(fb.path[0] == 0)
+			strecpy(fb.path, fb.path+sizeof(fb.path), path);
+		else if(strcmp(fb.path, path) != 0)
+			return;
+		if(strcmp(key, "reg") == 0 && len >= 8){
+			n = len >= 12 ? 2 : 1;
+			fb.addr = getcells(p, n);
+			fb.size = getcells(p+n*4, len - n*4 >= 8 ? 2 : 1);
+		}else if(strcmp(key, "width") == 0)
+			fb.width = beget4(p);
+		else if(strcmp(key, "height") == 0)
+			fb.height = beget4(p);
+		else if(strcmp(key, "stride") == 0)
+			fb.stride = beget4(p);
+		else if(strcmp(key, "format") == 0)
+			strecpy(fb.format, fb.format+sizeof(fb.format), (char*)val);
 		return;
 	}
 	if(strcmp(path, "/emmc2bus") == 0 && strcmp(key, "dma-ranges") == 0 && len == (2*4 + 2*4 + 1*4)){
@@ -141,6 +188,14 @@ devtreeprop(char *path, char *key, void *val, int len)
 		}
 		return;
 	}
+	if(strstr(path, "/pinctrl@7d504100") != nil && strcmp(key, "compatible") == 0){
+		/* tells the bcm2712 steppings apart */
+		if(findconf("*pinctrl") < 0){
+			strecpy(pinctrl, pinctrl+sizeof(pinctrl), (char*)val);
+			addconf("*pinctrl", pinctrl);
+		}
+		return;
+	}
 	if(strcmp(path, "/chosen") == 0 && strcmp(key, "bootargs") == 0){
 		if(len > BOOTARGSLEN)
 			len = BOOTARGSLEN;
@@ -151,12 +206,21 @@ devtreeprop(char *path, char *key, void *val, int len)
 }
 
 static uchar*
+skipnop(uchar *p, uchar *e)
+{
+	while(p+4 <= e && beget4(p) == DtNop)
+		p += 4;
+	return p;
+}
+
+static uchar*
 devtreenode(Devtree *t, uchar *p, char *cp)
 {
 	uchar *e = (uchar*)t->stab;
 	char *s;
 	int n;
 
+	p = skipnop(p, e);
 	if(p+4 > e || beget4(p) != DtBeginNode)
 		return nil;
 	p += 4;
@@ -169,6 +233,7 @@ devtreenode(Devtree *t, uchar *p, char *cp)
 	memmove(cp - n, (char*)p, n);
 	*cp = 0;
 	p += (n + 4) & ~3;
+	p = skipnop(p, e);
 	while(p+12 <= e && beget4(p) == DtProp){
 		n = beget4(p+4);
 		if(p + 12 + n > e)
@@ -179,12 +244,14 @@ devtreenode(Devtree *t, uchar *p, char *cp)
 			return nil;
 		devtreeprop(t->path, s, p+12, n);
 		p += 12 + ((n + 3) & ~3);
+		p = skipnop(p, e);
 	}
 	while(p+4 <= e && beget4(p) == DtBeginNode){
 		*cp = '/';
 		p = devtreenode(t, p, cp+1);
 		if(p == nil)
 			return nil;
+		p = skipnop(p, e);
 	}
 	if(p+4 > e || beget4(p) != DtEndNode)
 		return nil;
@@ -208,6 +275,11 @@ parsedevtree(uchar *base, uintptr len)
 	if(t->stab >= (char*)t->end)
 		return -1;
 	devtreenode(t, base + beget4(base+8), t->path);
+	if(fb.size != 0 && findconf("*simplefb") < 0){
+		snprint(simplefb, sizeof(simplefb), "%#llux %#llux %ud %ud %ud %s",
+			fb.addr, fb.size, fb.width, fb.height, fb.stride, fb.format);
+		addconf("*simplefb", simplefb);
+	}
 	return  0;
 }
 
