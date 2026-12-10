@@ -1,0 +1,139 @@
+CONF=pi5
+CONFLIST=pi5
+
+loadaddr=0xffffffffc0200000
+
+objtype=arm64
+</$objtype/mkfile
+p=9
+
+DEVS=`{rc ../port/mkdevlist $CONF}
+
+PORT=\
+	alarm.$O\
+	alloc.$O\
+	allocb.$O\
+	auth.$O\
+	cache.$O\
+	chan.$O\
+	dev.$O\
+	edf.$O\
+	fault.$O\
+	mul64fract.$O\
+	page.$O\
+	parse.$O\
+	pgrp.$O\
+	portclock.$O\
+	print.$O\
+	proc.$O\
+	qio.$O\
+	qlock.$O\
+	rdb.$O\
+	rebootcmd.$O\
+	segment.$O\
+	syscallfmt.$O\
+	sysfile.$O\
+	sysproc.$O\
+	taslock.$O\
+	tod.$O\
+	xalloc.$O\
+	userinit.$O\
+
+OBJ=\
+	l.$O\
+	cache.v8.$O\
+	bootargs.$O\
+	clock.$O\
+	fpu.$O\
+	main.$O\
+	mmu.$O\
+	mem.$O\
+	sysreg.$O\
+	random.$O\
+	trap.$O\
+	$CONF.root.$O\
+	$CONF.rootc.$O\
+	$DEVS\
+	$PORT\
+
+# HFILES=
+
+LIB=\
+	/$objtype/lib/libmemlayer.a\
+	/$objtype/lib/libmemdraw.a\
+	/$objtype/lib/libdraw.a\
+	/$objtype/lib/libip.a\
+	/$objtype/lib/libsec.a\
+	/$objtype/lib/libmp.a\
+	/$objtype/lib/libc.a\
+	/$objtype/lib/libdtracy.a\
+
+9:V: $p$CONF s$p$CONF
+
+$p$CONF:DQ:	$OBJ $CONF.$O $LIB
+	echo '# linking raw kernel'	# H6: no headers, data segment aligned
+	$LD -s -l -o $target -H6 -R0x10000 -T$loadaddr $prereq
+
+s$p$CONF:DQ:	$OBJ $CONF.$O $LIB
+	echo '# linking kernel with symbols'
+	$LD -l -o $target -R0x10000 -T$loadaddr $prereq
+	size $target
+
+$p$CONF.gz:D:	$p$CONF
+	gzip -9 <$p$CONF >$target
+
+$OBJ: $HFILES
+
+install:V: /$objtype/$p$CONF
+
+/$objtype/$p$CONF:D: $p$CONF s$p$CONF
+	cp -x $p$CONF s$p$CONF /$objtype/
+
+BCM64FILES=`{../port/mkfilelist ../bcm64 | sed 's/(archbcm3|archbcm4|clock|gic)[|)]//g'}
+^($BCM64FILES)\.$O:R:	'../bcm64/\1.c'
+	$CC $CFLAGS -I. -. ../bcm64/$stem1.c
+
+ARM64FILES=`{../port/mkfilelist ../arm64 | sed 's/(bootargs|clock|gic|main|mem)[|)]//g'}
+^($ARM64FILES)\.$O:R:	'../arm64/\1.c'
+	$CC $CFLAGS -I. -. ../arm64/$stem1.c
+
+l.$O:	l.s
+	$AS $AFLAGS l.s
+rebootcode.$O:	../bcm64/rebootcode.s
+	$AS $AFLAGS -I. -. ../bcm64/rebootcode.s
+cache.v8.$O:	../arm64/cache.v8.s
+	$AS $AFLAGS -I. -. ../arm64/cache.v8.s
+init9.$O:	../arm64/init9.s
+	$AS $AFLAGS -I. -. ../arm64/init9.s
+
+REPCC=`{../port/mkfilelist ../bcm | sed 's/(mmu|fpu|trap|clock|main|mem|archbcm|archbcm2|emmc|gpio|i2cbcm|i2cgpio|ether4330|usbdwc|uartmini|uartpl011|devgpio)[|)]//g'}
+^($REPCC)\.$O:R:	'../bcm/\1.c'
+	$CC $CFLAGS -I. -. ../bcm/$stem1.c
+
+<../boot/bootmkfile
+<../port/portmkfile
+<|../port/mkbootrules $CONF
+
+arch.$O clock.$O fpiarm.$O main.$O mmu.$O screen.$O syscall.$O trap.$O: \
+	/$objtype/include/ureg.h
+trap.$O main.$O: /sys/include/tos.h
+l.$O cache.v8.$O mmu.$O mem.$O rebootcode.$O: mem.h
+l.$O cache.v8.$O archbcm5.$O clock.$O gic.$O fpu.$O trap.$O rebootcode.$O vcore.$O main.$O: ../arm64/sysreg.h
+main.$O: rebootcode.i
+
+devmouse.$O screen.$O: screen.h
+sdhc.$O: ../port/sd.h
+rp1.$O usbxhcirp1.$O: rp1.h
+usbxhcirp1.$O: ../port/usb.h ../port/usbxhci.h
+
+screen.h:D: ../bcm/screen.h
+	echo '#include "../bcm/screen.h"' > screen.h
+
+initcode.out:		init9.$O initcode.$O /$objtype/lib/libc.a
+	$LD -l -R1 -s -o $target $prereq
+
+rebootcode.out:		rebootcode.$O cache.v8.$O
+	$LD -l -H6 -R1 -T0x90000 -s -o $target $prereq
+
+$CONF.clean:
+	rm -rf $p$CONF s$p$CONF errstr.h screen.h $CONF.c boot$CONF.c

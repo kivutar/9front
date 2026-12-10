@@ -1,0 +1,41 @@
+dev
+	root
+	cons
+	swap
+	env
+	pipe
+	proc
+	mnt
+	srv
+	shr
+	dup
+	arch
+	tls
+	cap
+	fs
+	draw	screen swcursor
+	mouse
+	uart
+	sd
+	usb
+
+link
+	archbcm5
+	sdhc
+	usbxhcirp1	usbxhci rp1
+
+misc
+	uartpl011
+	sdmmc	sdhc
+	gic
+	vcore
+	dma
+
+port
+	int cpuserver = 0;
+
+bootdir
+	boot
+	/$objtype/bin/paqfs
+	/$objtype/bin/auth/factotum
+	$CONF.bootfs.paq	bootfs.paq
