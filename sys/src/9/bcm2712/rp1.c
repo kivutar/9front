@@ -46,6 +46,7 @@ enum {
 	Apbs		= 0x108000/4,
 	MsixCfg		= 0x8/4,
 		MsixEnable	= 1<<0,
+		MsixIack	= 1<<2,
 		MsixIackEn	= 1<<3,
 	RegSet		= 0x800/4,
 	RegClr		= 0xc00/4,
@@ -101,15 +102,21 @@ msixinit(u32int *cfg)
 }
 
 int
-rp1irq(int n)
+rp1irq(int n, int level)
 {
 	if(msix == nil)
 		return -1;
-	rp1[Apbs + RegClr + MsixCfg + n] = MsixIackEn;
+	rp1[Apbs + (level ? RegSet : RegClr) + MsixCfg + n] = MsixIackEn;
 	rp1[Apbs + RegSet + MsixCfg + n] = MsixEnable;
 	msix[n*4+3] = 0;
 	coherence();
 	return IRQmip0 + n;
+}
+
+void
+rp1iack(int n)
+{
+	rp1[Apbs + RegSet + MsixCfg + n] = MsixIack;
 }
 
 u32int*

@@ -78,6 +78,10 @@ mmu0init(uintptr *l1)
 
 uintptr memholebase, memholelimit;
 
+/* uncached memory for ucalloc() at the top of the first bank */
+enum { Ucramsize = 1*MiB };
+static uintptr ucrambase, ucramtop;
+
 static void
 memhole(void)
 {
@@ -121,6 +125,8 @@ meminit(void)
 	conf.mem[0].base = PHYSDRAM;
 	conf.mem[0].limit = PHYSDRAM + memsize;
 	memhole();
+	conf.mem[0].limit -= Ucramsize;
+	ucrambase = ucramtop = conf.mem[0].limit;
 
 	/*
 	 * now we know the real memory regions, unmap
@@ -149,8 +155,24 @@ meminit(void)
 		kmapram(conf.mem[i].base, conf.mem[i].limit);
 	}
 	flushtlb();
+	mmukmap((KZERO+ucrambase) | PTEUNCACHED, ucrambase, Ucramsize);
 
 	/* rampage() is now done, count up the pages for each bank */
 	for(i=0; i<nelem(conf.mem); i++)
 		conf.mem[i].npage = (conf.mem[i].limit - conf.mem[i].base)/BY2PG;
+}
+
+void*
+ucalloc(usize size)
+{
+	static Lock lk;
+	uintptr pa;
+
+	lock(&lk);
+	pa = ucramtop;
+	ucramtop = ROUND(pa+size, 64);
+	if(ucramtop > ucrambase+Ucramsize)
+		panic("ucalloc: need %zd bytes", size);
+	unlock(&lk);
+	return (void*)(KZERO+pa);
 }

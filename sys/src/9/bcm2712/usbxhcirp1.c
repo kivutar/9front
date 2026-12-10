@@ -42,7 +42,7 @@ reset(Hci *hp)
 Found:
 	ctlr->dmaaddr = rp1dmaaddr;
 	hp->tbdf = BUSUNKNOWN;
-	hp->irq = rp1irq(irqs[i]);
+	hp->irq = rp1irq(irqs[i], 0);
 	xhcilinkage(hp, ctlr);
 	return 0;
 }
