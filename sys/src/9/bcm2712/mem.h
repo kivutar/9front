@@ -59,6 +59,7 @@
 
 /* 0-0x80000 is tf-a's */
 #define CONFADDR	(KZERO+0x80100)
+#define	SPINTABLE	(KZERO+0x80000)	/* cpus parked by reboot */
 #define	REBOOTADDR	(0x90000)		/* reboot code - physical address */
 #define	VCBUFFER	(KZERO+0x98000)		/* videocore mailbox buffer */
 

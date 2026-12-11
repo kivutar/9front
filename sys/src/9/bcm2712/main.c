@@ -143,8 +143,13 @@ mpinit(void)
 		MACHP(i)->machno = i;
 		cachedwbinvse(MACHP(i), MACHSIZE);
 	}
-	for(i = 1; i < conf.nmach; i++)
-		psci(0xC4000003, i<<8, PADDR(_start), 1);	/* CPU_ON */
+	for(i = 1; i < conf.nmach; i++){
+		if(psci(0xC4000004, i<<8, 0, 0) == 0){	/* AFFINITY_INFO: parked by reboot */
+			((uvlong*)SPINTABLE)[i] = PADDR(_start);
+			cachedwbse(&((uvlong*)SPINTABLE)[i], sizeof(uvlong));
+		}else
+			psci(0xC4000003, i<<8, PADDR(_start), 1);	/* CPU_ON */
+	}
 
 	sev();
 	delay(100);

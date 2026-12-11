@@ -99,8 +99,8 @@ ARM64FILES=`{../port/mkfilelist ../arm64 | sed 's/(bootargs|clock|gic|main|mem)[
 
 l.$O:	l.s
 	$AS $AFLAGS l.s
-rebootcode.$O:	../bcm64/rebootcode.s
-	$AS $AFLAGS -I. -. ../bcm64/rebootcode.s
+rebootcode.$O:	rebootcode.s
+	$AS $AFLAGS rebootcode.s
 cache.v8.$O:	../arm64/cache.v8.s
 	$AS $AFLAGS -I. -. ../arm64/cache.v8.s
 init9.$O:	../arm64/init9.s
