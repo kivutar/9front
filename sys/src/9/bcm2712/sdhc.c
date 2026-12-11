@@ -1,5 +1,5 @@
 /*
- * bcm2712 sd host controller (sdio1)
+ * bcm2712 sd host controllers: sdio1 (sd card), sdio2 (wifi)
  *
  * Copyright © 2012,2019 Richard Miller <r.miller@acm.org>
  *
@@ -15,14 +15,15 @@
 #include "io.h"
 #include "../port/sd.h"
 
-#define SDHCREGS	(VIRTIO1+0xfff000)
-#define SDHCCFG	((u32int*)(VIRTIO1+0xfff400))
 #define AONGPIO	((u32int*)(VIRTIO+0x1517c00))
+#define PINCTRL	((u32int*)(VIRTIO+0x1504100))
+#define GIO	((u32int*)(VIRTIO+0x1508500))
 
 enum {
 	Extfreq		= 200*Mhz,
 
 	IRQsdio1	= 32+273,
+	IRQsdio2	= 32+274,
 
 	CfgCtrl		= 0x00>>2,
 		SdcdNTestEn	= 1<<31,
@@ -33,6 +34,10 @@ enum {
 
 	GpioIovddSel	= 3,	/* aon gpios */
 	GpioSdPwrOn	= 4,
+
+	GioData		= 0x04>>2,
+	GioIodir	= 0x08>>2,	/* 1 = input */
+	GpioWlOn	= 28,
 };
 
 enum {
@@ -176,24 +181,24 @@ enum {
 
 typedef struct Ctlr Ctlr;
 struct Ctlr {
+	uvlong	pa;		/* host regs; cfg at pa+0x400 */
+	u32int	*regs;
+	u32int	*cfg;
+	int	irq;
+	void	(*power)(Ctlr*);
 	Rendez	r;
 	ulong	extclk;
 	Adma	*dma;
 	uintptr	busdram;
 };
 
-static Ctlr sdhc;
-
 static void sdhcinterrupt(Ureg*, void*);
 
 static void
-WR(int reg, u32int val)
+WR(Ctlr *ctlr, int reg, u32int val)
 {
-	u32int *r = (u32int*)SDHCREGS;
-
-	if(0)print("WR %2.2ux %ux\n", reg<<2, val);
 	coherence();
-	r[reg] = val;
+	ctlr->regs[reg] = val;
 }
 
 static uint
@@ -208,7 +213,7 @@ clkdiv(uint d)
 }
 
 static Adma*
-dmaalloc(void *addr, int len)
+dmaalloc(Ctlr *ctlr, void *addr, int len)
 {
 	int n;
 	uintptr a;
@@ -225,7 +230,7 @@ dmaalloc(void *addr, int len)
 			p->desc |= Maxdma<<OLength;
 		if(PADDR(a) + Maxdma > 0x100000000ULL)
 			panic("sdhc: dma buffer %#p above 4GB", PADDR(a));
-		p->addr = sdhc.busdram + (PADDR(a) - PHYSDRAM);
+		p->addr = ctlr->busdram + (PADDR(a) - PHYSDRAM);
 		a += Maxdma;
 		len -= Maxdma;
 		n--;
@@ -235,17 +240,17 @@ dmaalloc(void *addr, int len)
 }
 
 static void
-sdhcclk(uint freq)
+sdhcclk(Ctlr *ctlr, uint freq)
 {
-	u32int *r = (u32int*)SDHCREGS;
+	u32int *r = ctlr->regs;
 	uint div;
 	int i;
 
-	SDHCCFG[CfgPinsel] = (SDHCCFG[CfgPinsel] & ~PinselMask) | PinselSd;
-	div = sdhc.extclk / (freq<<1);
-	if(sdhc.extclk / (div<<1) > freq)
+	ctlr->cfg[CfgPinsel] = (ctlr->cfg[CfgPinsel] & ~PinselMask) | PinselSd;
+	div = ctlr->extclk / (freq<<1);
+	if(ctlr->extclk / (div<<1) > freq)
 		div++;
-	WR(Control1, clkdiv(div) |
+	WR(ctlr, Control1, clkdiv(div) |
 		DTO<<Datatoshift | Clkgendiv | Clken | Clkintlen);
 	for(i = 0; i < 1000; i++){
 		delay(1);
@@ -257,47 +262,39 @@ sdhcclk(uint freq)
 }
 
 static void
-sdhcbus(SDio*, int width, int speed)
+sdhcbus(SDio *io, int width, int speed)
 {
-	u32int *r = (u32int*)SDHCREGS;
+	Ctlr *ctlr = io->aux;
+	u32int *r = ctlr->regs;
 
 	switch(width){
 	case 1:
-		WR(Control0, (r[Control0] & ~DwidthMask) | Dwidth1);
+		WR(ctlr, Control0, (r[Control0] & ~DwidthMask) | Dwidth1);
 		break;
 	case 4:
-		WR(Control0, (r[Control0] & ~DwidthMask) | Dwidth4);
+		WR(ctlr, Control0, (r[Control0] & ~DwidthMask) | Dwidth4);
 		break;
 	case 8:
-		WR(Control0, (r[Control0] & ~DwidthMask) | Dwidth8);
+		WR(ctlr, Control0, (r[Control0] & ~DwidthMask) | Dwidth8);
 		break;
 	}
 
 	if(speed)
-		sdhcclk(speed);
+		sdhcclk(ctlr, speed);
 }
 
 static int
-datadone(void*)
+datadone(void *arg)
 {
-	u32int *r = (u32int*)SDHCREGS;
-	int i;
+	Ctlr *ctlr = arg;
 
-	i = r[Interrupt];
-	return i & (Datadone|Err);
+	return ctlr->regs[Interrupt] & (Datadone|Err);
 }
 
-static int
-sdhcinit(SDio *)
+/* power cycle the card at 3.3V: the firmware may leave it in 1.8V mode */
+static void
+cardpower(Ctlr *ctlr)
 {
-	u32int *r = (u32int*)SDHCREGS;
-	ulong clk;
-
-	sdhc.busdram = 0;
-	clk = Extfreq;
-	sdhc.extclk = clk;
-
-	/* power cycle the card at 3.3V: the firmware may leave it in 1.8V mode */
 	AONGPIO[2] &= ~(1<<GpioIovddSel | 1<<GpioSdPwrOn);
 	AONGPIO[1] &= ~(1<<GpioSdPwrOn);
 	coherence();
@@ -310,26 +307,103 @@ sdhcinit(SDio *)
 	delay(20);
 
 	/* card detect is a gpio: force it */
-	SDHCCFG[CfgCtrl] = (SDHCCFG[CfgCtrl] & ~SdcdNTestLev) | SdcdNTestEn;
-	if(0)print("sdhc control %8.8ux %8.8ux %8.8ux\n",
-		r[Control0], r[Control1], r[Control2]);
-	WR(Control1, Srsthc);
+	ctlr->cfg[CfgCtrl] = (ctlr->cfg[CfgCtrl] & ~SdcdNTestLev) | SdcdNTestEn;
+}
+
+/*
+ * the pin registers moved between the c and d steppings.
+ * fsel 0 = gpio, pull 0 = none, 2 = up
+ */
+typedef struct Pin Pin;
+struct Pin {
+	uchar	mr, mb, fsel;
+	uchar	pr, pb, pull;
+};
+
+/* wl_on (gpio28), sd2 clk, cmd, d0-d3 (gpio30-35) */
+static Pin c0pins[] = {
+	{3, 4, 0, 9, 5, 0},
+	{3, 6, 4, 9, 7, 0},
+	{3, 7, 4, 9, 8, 2},
+	{4, 0, 4, 9, 9, 2},
+	{4, 1, 3, 9, 10, 2},
+	{4, 2, 4, 9, 11, 2},
+	{4, 3, 3, 9, 12, 2},
+};
+static Pin d0pins[] = {
+	{2, 4, 0, 5, 10, 0},
+	{2, 6, 1, 5, 12, 0},
+	{2, 7, 1, 5, 13, 2},
+	{3, 0, 1, 5, 14, 2},
+	{3, 1, 1, 6, 0, 2},
+	{3, 2, 1, 6, 1, 2},
+	{3, 3, 1, 6, 2, 2},
+};
+
+static Pin*
+wifipins(void)
+{
+	char *p;
+
+	if((p = getconf("*pinctrl")) == nil)
+		return nil;
+	if(strcmp(p, "brcm,bcm2712d0-pinctrl") == 0)
+		return d0pins;
+	if(strcmp(p, "brcm,bcm2712c0-pinctrl") == 0
+	|| strcmp(p, "brcm,bcm2712-pinctrl") == 0)
+		return c0pins;
+	return nil;
+}
+
+/* power cycle the wifi chip with wl_on */
+static void
+wifipower(Ctlr *ctlr)
+{
+	Pin *p, *e;
+
+	p = wifipins();
+	for(e = p + nelem(d0pins); p < e; p++){
+		PINCTRL[p->mr] = (PINCTRL[p->mr] & ~(0xf<<4*p->mb)) | p->fsel<<4*p->mb;
+		PINCTRL[p->pr] = (PINCTRL[p->pr] & ~(3<<2*p->pb)) | p->pull<<2*p->pb;
+	}
+
+	GIO[GioData] &= ~(1<<GpioWlOn);
+	GIO[GioIodir] &= ~(1<<GpioWlOn);
+	coherence();
+	delay(20);
+	GIO[GioData] |= 1<<GpioWlOn;
+	coherence();
+	delay(150);
+
+	ctlr->cfg[CfgCtrl] = (ctlr->cfg[CfgCtrl] & ~SdcdNTestLev) | SdcdNTestEn;
+}
+
+static int
+sdhcinit(SDio *io)
+{
+	Ctlr *ctlr = io->aux;
+	u32int *r = ctlr->regs;
+
+	ctlr->busdram = 0;
+	ctlr->extclk = Extfreq;
+	(*ctlr->power)(ctlr);
+	WR(ctlr, Control1, Srsthc);
 	delay(10);
 	while(r[Control1] & Srsthc)
 		;
-	WR(Control1, Srstdata);
+	WR(ctlr, Control1, Srstdata);
 	delay(10);
-	WR(Control1, 0);
+	WR(ctlr, Control1, 0);
 	return 0;
 }
 
 static int
-sdhcinquiry(SDio *, char *inquiry, int inqlen)
+sdhcinquiry(SDio *io, char *inquiry, int inqlen)
 {
-	u32int *r = (u32int*)SDHCREGS;
+	Ctlr *ctlr = io->aux;
 	uint ver;
 
-	ver = r[Slotisrver] >> 16;
+	ver = ctlr->regs[Slotisrver] >> 16;
 	return snprint(inquiry, inqlen,
 		"BCM SD Host Controller %2.2x Version %2.2x",
 		ver&0xFF, ver>>8);
@@ -338,22 +412,25 @@ sdhcinquiry(SDio *, char *inquiry, int inqlen)
 static void
 sdhcenable(SDio *io)
 {
-	WR(Control0, 0);
+	Ctlr *ctlr = io->aux;
+
+	WR(ctlr, Control0, 0);
 	delay(1);
-	WR(Control0, V3_3 | Buspower | Dwidth1 | DmaADMA2);
-	WR(Control1, 0);
+	WR(ctlr, Control0, V3_3 | Buspower | Dwidth1 | DmaADMA2);
+	WR(ctlr, Control1, 0);
 	delay(1);
-	sdhcclk(400000);
-	WR(Irpten, 0);
-	WR(Irptmask, ~(Cardintr|Dmaintr));
-	WR(Interrupt, ~0);
-	intrenable(IRQsdio1, sdhcinterrupt, nil, BUSUNKNOWN, io->name);
+	sdhcclk(ctlr, 400000);
+	WR(ctlr, Irpten, 0);
+	WR(ctlr, Irptmask, ~(Cardintr|Dmaintr));
+	WR(ctlr, Interrupt, ~0);
+	intrenable(ctlr->irq, sdhcinterrupt, ctlr, BUSUNKNOWN, io->name);
 }
 
 static int
-sdhccmd(SDio*, SDiocmd *cmd, u32int arg, u32int *resp)
+sdhccmd(SDio *io, SDiocmd *cmd, u32int arg, u32int *resp)
 {
-	u32int *r = (u32int*)SDHCREGS;
+	Ctlr *ctlr = io->aux;
+	u32int *r = ctlr->regs;
 	u32int c;
 	int i;
 	ulong now;
@@ -390,7 +467,7 @@ sdhccmd(SDio*, SDiocmd *cmd, u32int arg, u32int *resp)
 	if(r[Status] & Cmdinhibit){
 		print("sdhccmd: need to reset Cmdinhibit intr %ux stat %ux\n",
 			r[Interrupt], r[Status]);
-		WR(Control1, r[Control1] | Srstcmd);
+		WR(ctlr, Control1, r[Control1] | Srstcmd);
 		while(r[Control1] & Srstcmd)
 			;
 		while(r[Status] & Cmdinhibit)
@@ -400,19 +477,19 @@ sdhccmd(SDio*, SDiocmd *cmd, u32int arg, u32int *resp)
 	   ((c & Isdata) || (c & Respmask) == Resp48busy)){
 		print("sdhccmd: need to reset Datinhibit intr %ux stat %ux\n",
 			r[Interrupt], r[Status]);
-		WR(Control1, r[Control1] | Srstdata);
+		WR(ctlr, Control1, r[Control1] | Srstdata);
 		while(r[Control1] & Srstdata)
 			;
 		while(r[Status] & Datinhibit)
 			;
 	}
-	WR(Arg1, arg);
+	WR(ctlr, Arg1, arg);
 	if((i = (r[Interrupt] & ~Cardintr)) != 0){
 		if(i != Cardinsert)
 			print("sdhc: before command, intr was %ux\n", i);
-		WR(Interrupt, i);
+		WR(ctlr, Interrupt, i);
 	}
-	WR(Cmdtm, c);
+	WR(ctlr, Cmdtm, c);
 	now = MACHP(0)->ticks;
 	while(((i=r[Interrupt])&(Cmddone|Err)) == 0)
 		if(MACHP(0)->ticks - now > HZ)
@@ -421,15 +498,15 @@ sdhccmd(SDio*, SDiocmd *cmd, u32int arg, u32int *resp)
 		if((i&~(Err|Cardintr)) != Ctoerr)
 			print("sdhc: %s cmd %ux arg %ux error intr %ux stat %ux\n",
 				cmd->name, c, arg, i, r[Status]);
-		WR(Interrupt, i);
+		WR(ctlr, Interrupt, i);
 		if(r[Status]&Cmdinhibit){
-			WR(Control1, r[Control1]|Srstcmd);
+			WR(ctlr, Control1, r[Control1]|Srstcmd);
 			while(r[Control1]&Srstcmd)
 				;
 		}
 		error(Eio);
 	}
-	WR(Interrupt, i & ~(Datadone|Readrdy|Writerdy));
+	WR(ctlr, Interrupt, i & ~(Datadone|Readrdy|Writerdy));
 	switch(c & Respmask){
 	case Resp136:
 		resp[0] = r[Resp0]<<8;
@@ -446,70 +523,73 @@ sdhccmd(SDio*, SDiocmd *cmd, u32int arg, u32int *resp)
 		break;
 	}
 	if((c & Respmask) == Resp48busy){
-		WR(Irpten, r[Irpten]|Datadone|Err);
-		tsleep(&sdhc.r, datadone, 0, 3000);
+		WR(ctlr, Irpten, r[Irpten]|Datadone|Err);
+		tsleep(&ctlr->r, datadone, ctlr, 3000);
 		i = r[Interrupt];
 		if((i & Datadone) == 0)
 			print("sdhcio: no Datadone after %s\n", cmd->name);
 		if(i & Err)
 			print("sdhcio: %s error interrupt %ux\n",
 				cmd->name, r[Interrupt]);
-		WR(Interrupt, i);
+		WR(ctlr, Interrupt, i);
 	}
 	return 0;
 }
 
 static void
-sdhciosetup(SDio*, int write, void *buf, int bsize, int bcount)
+sdhciosetup(SDio *io, int write, void *buf, int bsize, int bcount)
 {
+	Ctlr *ctlr = io->aux;
 	int len;
 
 	len = bsize * bcount;
 	assert(((uintptr)buf&3) == 0);
 	assert((len&3) == 0);
 	assert(bsize <= 2048);
-	WR(Blksizecnt, bcount<<16 | bsize);
-	if(sdhc.dma)
-		sdfree(sdhc.dma);
-	sdhc.dma = dmaalloc(buf, len);
+	WR(ctlr, Blksizecnt, bcount<<16 | bsize);
+	if(ctlr->dma)
+		sdfree(ctlr->dma);
+	ctlr->dma = dmaalloc(ctlr, buf, len);
 	if(write)
 		cachedwbse(buf, len);
 	else
 		cachedwbinvse(buf, len);
-	WR(Dmadesc, sdhc.busdram + (PADDR(sdhc.dma) - PHYSDRAM));
+	WR(ctlr, Dmadesc, ctlr->busdram + (PADDR(ctlr->dma) - PHYSDRAM));
 }
 
 static void
-sdhcio(SDio*, int write, uchar *buf, int len)
+sdhcio(SDio *io, int write, uchar *buf, int len)
 {
-	u32int *r = (u32int*)SDHCREGS;
+	Ctlr *ctlr = io->aux;
+	u32int *r = ctlr->regs;
 	int i;
 
-	WR(Irpten, r[Irpten] | Datadone|Err);
-	tsleep(&sdhc.r, datadone, 0, 3000);
-	WR(Irpten, r[Irpten] & ~(Datadone|Err));
+	WR(ctlr, Irpten, r[Irpten] | Datadone|Err);
+	tsleep(&ctlr->r, datadone, ctlr, 3000);
+	WR(ctlr, Irpten, r[Irpten] & ~(Datadone|Err));
 	i = r[Interrupt];
 	if((i & (Datadone|Err)) != Datadone){
 		print("sdhc: %s error intr %ux stat %ux\n",
 			write? "write" : "read", i, r[Status]);
-		WR(Interrupt, i);
+		WR(ctlr, Interrupt, i);
 		error(Eio);
 	}
-	WR(Interrupt, i);
+	WR(ctlr, Interrupt, i);
 	if(!write)
 		cachedinvse(buf, len);
 }
 
 static void
-sdhcinterrupt(Ureg*, void*)
-{	
-	u32int *r = (u32int*)SDHCREGS;
+sdhcinterrupt(Ureg*, void *arg)
+{
+	Ctlr *ctlr = arg;
+	u32int *r = ctlr->regs;
 	int i;
 
 	i = r[Interrupt];
 	if(i&(Datadone|Err))
-		wakeup(&sdhc.r);
-	WR(Irpten, r[Irpten] & ~i);
+		wakeup(&ctlr->r);
+	WR(ctlr, Irpten, r[Irpten] & ~i);
 }
 
 static void
@@ -518,19 +598,39 @@ sdhcled(SDio*, int on)
 	okay(on);
 }
 
+static Ctlr sdio1 = {
+	.pa = 0x1000fff000ULL,
+	.irq = IRQsdio1,
+	.power = cardpower,
+};
+
+static Ctlr sdio2 = {
+	.pa = 0x1001100000ULL,
+	.irq = IRQsdio2,
+	.power = wifipower,
+};
+
 void
 sdhclink(void)
 {
-	static SDio io = {
-		"sdhc",
-		sdhcinit,
-		sdhcenable,
-		sdhcinquiry,
-		sdhccmd,
-		sdhciosetup,
-		sdhcio,
-		sdhcbus,
-		sdhcled,
-	};
-	addmmcio(&io);
+	static SDio io[2];
+	static Ctlr *ctlr[2] = { &sdio1, &sdio2 };
+	int i, n;
+
+	n = wifipins() != nil ? 2 : 1;
+	for(i = 0; i < n; i++){
+		ctlr[i]->regs = vmap(ctlr[i]->pa, 0x800);
+		ctlr[i]->cfg = ctlr[i]->regs + 0x400/4;
+		io[i].name = "sdhc";
+		io[i].init = sdhcinit;
+		io[i].enable = sdhcenable;
+		io[i].inquiry = sdhcinquiry;
+		io[i].cmd = sdhccmd;
+		io[i].iosetup = sdhciosetup;
+		io[i].io = sdhcio;
+		io[i].bus = sdhcbus;
+		io[i].led = sdhcled;
+		io[i].aux = ctlr[i];
+		addmmcio(&io[i]);
+	}
 }

@@ -122,7 +122,8 @@ l.$O cache.v8.$O archbcm5.$O clock.$O gic.$O fpu.$O trap.$O rebootcode.$O vcore.
 main.$O: rebootcode.i
 
 devmouse.$O screen.$O: screen.h
-sdhc.$O: ../port/sd.h
+sdhc.$O ether4330.$O: ../port/sd.h
+ether4330.$O: ../port/netif.h ../port/etherif.h
 rp1.$O usbxhcirp1.$O ethergem.$O: rp1.h
 ethergem.$O: ../port/netif.h ../port/etherif.h ../port/ethermii.h
 usbxhcirp1.$O: ../port/usb.h ../port/usbxhci.h
