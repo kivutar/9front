@@ -27,6 +27,7 @@ link
 	sdhc
 	usbxhcirp1	usbxhci rp1
 	ethergem	ethermii rp1
+	ether4330
 	audiohdmi
 	ethermedium
 	loopbackmedium
