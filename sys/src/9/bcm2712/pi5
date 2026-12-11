@@ -18,6 +18,7 @@ dev
 	draw	screen swcursor
 	mouse
 	uart
+	audio
 	sd
 	usb
 
@@ -26,6 +27,7 @@ link
 	sdhc
 	usbxhcirp1	usbxhci rp1
 	ethergem	ethermii rp1
+	audiohdmi
 	ethermedium
 	loopbackmedium
 	netdevmedium
