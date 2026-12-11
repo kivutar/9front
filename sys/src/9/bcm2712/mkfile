@@ -126,6 +126,7 @@ sdhc.$O: ../port/sd.h
 rp1.$O usbxhcirp1.$O ethergem.$O: rp1.h
 ethergem.$O: ../port/netif.h ../port/etherif.h ../port/ethermii.h
 usbxhcirp1.$O: ../port/usb.h ../port/usbxhci.h
+audiohdmi.$O: ../port/audioif.h
 
 screen.h:D: ../bcm/screen.h
 	echo '#include "../bcm/screen.h"' > screen.h
