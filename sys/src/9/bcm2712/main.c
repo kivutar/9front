@@ -147,6 +147,14 @@ mpinit(void)
 	for(i = 1; i < conf.nmach; i++){
 		Ureg u = {0};
 
+		u.r0 = 0xC4000004;	/* AFFINITY_INFO */
+		u.r1 = i<<8;
+		smccall(&u);
+		if(u.r0 == 0){		/* already on: parked by reboot */
+			((uvlong*)SPINTABLE)[i] = PADDR(_start);
+			cachedwbse(&((uvlong*)SPINTABLE)[i], sizeof(uvlong));
+			continue;
+		}
 		u.r0 = 0xC4000003;	/* CPU_ON */
 		u.r1 = i<<8;
 		u.r2 = PADDR(_start);

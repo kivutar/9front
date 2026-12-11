@@ -65,6 +65,19 @@ _secondary:
 
 	CBNZ	R0, _startup
 
+	/*
+	 * the page tables, stack and bss are written with the
+	 * mmu off: drop the lines a previous kernel left there.
+	 */
+	MOV	$(L0LOW-KZERO), R1
+	MOV	$end-KZERO(SB), R2
+_inval:
+	DC	R1, 3,7,14,1	/* CIVAC */
+	ADD	$64, R1
+	CMP	R1, R2
+	BGT	_inval
+	DSB	$SY
+
 	/* clear page table and machs */
 	MOV	$(L1BOT-KZERO), R1
 	MOV	$(MACHADDR(-1)-KZERO), R2
