@@ -1153,12 +1153,12 @@ void
 main(int argc, char *argv[])
 {
 	uchar mac[Eaddrlen], buf[4096], snonce[Noncelen], anonce[Noncelen];
-	static uchar brsne[258];
+	static uchar brsne[258], arsne[258];
 	static Eapconn conn;
 	char addr[128];
 	uchar *rsne;
 	int newptk; /* gate key reinstallation */
-	int rsnelen;
+	int rsnelen, arsnelen;
 	int n, try;
 
 	quotefmtinstall();
@@ -1167,6 +1167,7 @@ main(int argc, char *argv[])
 
 	rsne = nil;
 	rsnelen = -1;
+	arsnelen = 0;
 	peercipher = nil;
 	groupcipher = nil;
 
@@ -1244,6 +1245,15 @@ Connect:
 				goto Connect;
 			}
 			sysfatal("write auth: %r");
+		}
+
+		/* what we associated with, if the driver had to change it */
+		arsnelen = 0;
+		if(getifstats("rsne:", (char*)buf, sizeof(buf)) != nil)
+			arsnelen = hextob((char*)buf, nil, arsne, sizeof(arsne));
+		if(arsnelen <= 2){
+			memmove(arsne, rsne, rsnelen);
+			arsnelen = rsnelen;
 		}
 	} else {
 		authtype = AuthNone;
@@ -1390,7 +1400,7 @@ Connect:
 			memset(kd->rsc, 0, sizeof(kd->rsc));
 			memset(kd->eapoliv, 0, sizeof(kd->eapoliv));
 			memmove(kd->nonce, snonce, sizeof(kd->nonce));
-			replykey(&conn, (flags & ~(Fack|Fins)) | Fmic, kd, rsne, rsnelen);
+			replykey(&conn, (flags & ~(Fack|Fins)) | Fmic, kd, arsne, arsnelen);
 		} else {
 			uchar gtk[GTKlen];
 			int gtklen, gtkkid;
